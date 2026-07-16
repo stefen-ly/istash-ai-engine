@@ -1,9 +1,3 @@
-# fastapi
-# uvicorn
-# sqlalchemy
-# asyncpg
-# psycopg2
-# pydantic[dotenv]
 pydantic-settings
 fastapi
 uvicorn
@@ -11,3 +5,4 @@ sqlalchemy
 asyncpg
 psycopg2-binary
 pydantic[dotenv]
+greenlet
