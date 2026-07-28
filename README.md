@@ -42,7 +42,7 @@ pip install torch transformers ctranslate2   # needed once, for converting the K
 ### 4. Pull the Ollama models
 
 ```bash
-ollama pull qwen2.5vl:7b   # vision model, used for receipt images
+ollama pull qwen2.5vl:3b   # vision model, used for receipt images
 ollama pull qwen2.5:3b     # text model, used for voice transaction extraction
 ```
 

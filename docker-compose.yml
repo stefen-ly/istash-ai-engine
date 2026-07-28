@@ -27,5 +27,11 @@ services:
       - postgres_srv 
     env_file: 
       - .env 
+    environment:
+      # Overrides .env's DATABASE_URL: inside the Docker network, the DB is
+      # reachable at the service name "postgres_srv", not "localhost".
+      # .env itself stays untouched so `uvicorn app.main:app` still works
+      # correctly when run directly on your Mac outside Docker.
+      DATABASE_URL: postgresql+asyncpg://user:password@postgres_srv:5432/dbname
 volumes:
-  postgresql-python: 
+  postgresql-python:

@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import re
 
 import httpx
@@ -10,20 +11,31 @@ from PIL import Image
 class OllamaService:
 
     def __init__(self):
-        self.url = "http://localhost:11434/api/generate"
-        # Vision-capable model, used for image inputs (receipts). Pull it first: `ollama pull qwen2.5vl:7b`
-        self.model = "qwen2.5vl:7b"
-        # Lighter text-only model for plain-text tasks (e.g. transcript -> transaction).
-        # No image involved here, so no need to pay the vision-model cost.
-        # Pull it first: `ollama pull qwen2.5:3b`
-        self.text_model = "qwen2.5:3b"
+        # Was: self.url = "http://localhost:11434/api/generate"
+        self.url = "https://openrouter.ai/api/v1/chat/completions"
+        self.api_key = os.getenv("OPENROUTER_API_KEY")
+
+        # Vision model: hosted Qwen3-VL-32B via OpenRouter.
+        # NOTE: the original qwen2.5-vl-7b-instruct slug returned "no endpoints
+        # found" -- it's been pulled from provider rotation. This one is
+        # actively hosted and advertises robust OCR across 32 languages.
+        # Still worth verifying Khmer specifically before fully committing.
+        self.model = "qwen/qwen3-vl-32b-instruct"
+
+        # Text-only model for transaction extraction from voice transcripts.
+        # NOTE: qwen2.5:3b (your old local model) is not listed as a hosted
+        # OpenRouter model as of writing. Using 7b here instead — still very
+        # cheap per request, and this task is JSON extraction, not heavy
+        # generation, so the larger model costs very little extra.
+        self.text_model = "qwen/qwen-2.5-7b-instruct"
+
         self.max_dimension = 1280  # resize cap, longest side in px
 
     def _resize_image(self, image_path: str) -> bytes:
         """
         Resize the image so its longest side is at most self.max_dimension.
-        Cuts vision-token count -> faster inference, with minimal accuracy loss.
-        Leaves already-small images untouched.
+        Cuts image payload size -> faster upload + lower token cost, with
+        minimal accuracy loss. Leaves already-small images untouched.
         """
         with Image.open(image_path) as img:
             img = img.convert("RGB")  # drop alpha channel / weird color modes
@@ -40,37 +52,60 @@ class OllamaService:
             return buffer.getvalue()
 
     async def _generate(self, prompt: str, images: list[str] | None = None, model: str | None = None) -> str:
+        """
+        images: list of base64-encoded JPEG strings (no data: prefix needed,
+        we build the data URL here).
+        """
+        if images:
+            # Vision request: OpenAI-style content array with image_url data URLs.
+            content = [{"type": "text", "text": prompt}]
+            for img_b64 in images:
+                content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}
+                })
+            messages = [{"role": "user", "content": content}]
+        else:
+            # Text-only request: plain string content works fine.
+            messages = [{"role": "user", "content": prompt}]
+
         payload = {
             "model": model or self.model,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",       # constrain decoding to valid JSON directly
-            "keep_alive": "30m",    # keep model loaded in memory between requests
-            "options": {
-                "temperature": 0,
-                "num_predict": 500  # schema is small, no need to allow long generations
-            }
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 500,  # was num_predict
+            # response_format removed: not all OpenRouter-hosted providers support
+            # structured JSON output mode, and some return 400 when it's requested.
+            # _clean_json() below already strips fences/stray text as a safety net.
         }
 
-        if images:
-            payload["images"] = images
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
 
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(
                 self.url,
-                json=payload
+                json=payload,
+                headers=headers,
             )
+
+            if response.status_code != 200:
+                # Temporary debug logging -- remove once things are stable.
+                print("OPENROUTER ERROR RESPONSE:", response.text)
 
             response.raise_for_status()
 
             data = response.json()
 
-            return data["response"]
+            # OpenAI-style response shape, different from Ollama's {"response": ...}
+            return data["choices"][0]["message"]["content"]
 
     @staticmethod
     def _clean_json(raw: str) -> str:
         """
-        Safety net in case format='json' still returns fences or stray text.
+        Safety net in case response_format still returns fences or stray text.
         """
         raw = raw.strip()
         raw = re.sub(r"^```(?:json)?\s*", "", raw)
@@ -140,10 +175,41 @@ Return this exact JSON schema:
         prompt = f"""
 You are a financial transaction extraction AI.
 
-The input text may be:
+The input text comes from VOICE (speech-to-text), so expect it to be informal,
+unpunctuated, or slightly mistranscribed. It may be:
 - Khmer
 - English
 - Mixed Khmer and English
+
+Handle voice-specific quirks:
+- Numbers may be spoken as words ("twenty five dollars", "ប្រាំ ដុល្លារ") — convert to digits.
+- Filler words, false starts, or repeated words may appear ("uh", "like", "I mean") — ignore them.
+- There is no punctuation to rely on — infer meaning from context and word order.
+- Minor speech-to-text errors (dropped words, homophones, garbled currency words like
+  "បុលា" instead of "ដុល្លារ") may occur — infer the most likely intended meaning
+  rather than failing or defaulting to a wrong number.
+
+Khmer number words (spoken), for reference — map these exactly, do not guess:
+  មួយ=1, ពីរ=2, បី=3, បួន=4, ប្រាំ=5, ប្រាំមួយ=6, ប្រាំពីរ=7, ប្រាំបី=8, ប្រាំបួន=9, ដប់=10,
+  ដប់មួយ=11, ម្ភៃ=20, សាមសិប=30, សែសិប=40, ហាសិប=50, មួយរយ=100, ពាន់=1000
+  Combine naturally: ដប់ប្រាំ=15, ម្ភៃប្រាំ=25, ពីររយ=200.
+  Never substitute a different number than what was actually spoken.
+
+Category guidance — infer from the item/activity mentioned, not just the verb:
+  coffee, food, drinks, restaurant, snacks -> Food
+  bus, taxi, tuk-tuk, fuel, gas -> Transport
+  clothes, electronics, general purchases -> Shopping
+  rent, electricity, water, internet, phone bill -> Bills
+  doctor, medicine, hospital, pharmacy -> Health
+  movies, games, streaming -> Entertainment
+  If genuinely unclear, use "Other" rather than defaulting to "Shopping".
+
+Determine income vs expense from meaning, not from keywords alone. Do not default
+to "expense" when unsure — weigh both possibilities equally based on context:
+- Expense signals: spent, bought, paid, paid for, cost me, gave, lost, ទិញ (bought)
+- Income signals: received, got paid, earned, sold, was given, deposited, salary came in
+- Example: "my boss paid me 200 dollars" -> income (money received), not expense,
+  even though the word "paid" appears.
 
 Extract the transaction and return ONLY valid JSON.
 
@@ -156,9 +222,9 @@ Schema:
 }}
 
 Rules:
-- Determine whether it is income or expense.
-- Choose the closest category.
-- Amount must be a number only.
+- Determine whether it is income or expense based on meaning, not just individual words.
+- Choose the closest category based on the item or activity, not the verb.
+- Amount must be a number only (convert spoken numbers to digits exactly as spoken).
 - Return ONLY JSON.
 - Do not explain anything.
 

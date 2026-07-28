@@ -1,0 +1,12 @@
+.venv
+.git
+.gitignore
+__pycache__
+*.pyc
+.env
+uploads/
+README.md
+Justfile
+docker-compose.yml
+autopush.sh
+ 
