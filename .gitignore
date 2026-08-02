@@ -22,4 +22,5 @@ venv/
 
 # Whisper model
 whisper-small-khmer-v2-ct2/
-*.bin
+*.bin.env
+.env

@@ -2,6 +2,7 @@ import os
 import tempfile
 
 from fastapi import APIRouter, UploadFile, File, HTTPException
+from sqlalchemy import text
 
 from app.services.whisper_service import whisper_service
 from app.services.voice_service import (
@@ -17,7 +18,8 @@ voice_service = VoiceService()
 
 @router.post("/voice-to-json")
 async def voice_to_json(file: UploadFile = File(...)):
-
+    result = await voice_service.extract_transaction(text)
+    print("ROUTER RECEIVED:", result)  # <-- temp debug
     audio_path = None
 
     try:
