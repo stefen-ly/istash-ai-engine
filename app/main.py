@@ -66,12 +66,11 @@ def create_app() -> FastAPI:
 
 
     api_prefix = "/api/v1"
-    app.include_router(receipt_router, prefix=api_prefix, tags=["receipts"])
-    app.include_router(voice_router, prefix=api_prefix, tags=["voice"])
-    app.include_router(category_router, prefix=api_prefix, tags=["categories"])
-    app.include_router(assistant_router, prefix=api_prefix, tags=["assistant"])
-    app.include_router(recommendation_router.router, prefix=api_prefix, tags=["recommendations"])
-
+    app.include_router(receipt_router, prefix=api_prefix)
+    app.include_router(voice_router, prefix=api_prefix)
+    app.include_router(category_router, prefix=api_prefix)
+    app.include_router(assistant_router, prefix=api_prefix)
+    app.include_router(recommendation_router.router, prefix=api_prefix)
     return app
 
 
