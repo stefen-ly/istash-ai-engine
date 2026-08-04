@@ -9,9 +9,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import settings
+from app.core.config import settings
 from app.db import engine
 from app import models
+
 
 from app.api.receipt import router as receipt_router
 from app.api.voice_to_text import router as voice_router
@@ -63,9 +64,6 @@ def create_app() -> FastAPI:
             content={"detail": "Internal server error"},
         )
 
-    @app.get("/health", tags=["health"])
-    async def health_check():
-        return {"status": "ok"}
 
     api_prefix = "/api/v1"
     app.include_router(receipt_router, prefix=api_prefix, tags=["receipts"])

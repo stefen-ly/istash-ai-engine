@@ -1,21 +1,60 @@
 import json
 import re
-from typing import Optional
+from typing import Literal, Union
+from pydantic import BaseModel, Field
 
 from app.services.ollama_client import OllamaClient
 
 
-class NotATransactionError(Exception):
-    """Raised when the voice input is out of scope (not an expense/income transaction)."""
+# --- 1. PYDANTIC SCHEMAS ---
 
+class ValidTransactionResponse(BaseModel):
+    valid: Literal[True] = Field(..., description="Must be true for valid expense/income")
+    type: Literal["expense", "income"] = Field(..., description="Direction of money")
+    category: Literal[
+        "Food", "Transport", "Shopping", "Salary", "Bills",
+        "Entertainment", "Health", "Education", "Investment", "Gift", "Other"
+    ] = Field(..., description="Primary category based on Cambodian context")
+    amount: float = Field(..., gt=0, description="Numeric amount spoken by user")
+    currency: Literal["USD", "KHR"] = Field(..., description="USD or KHR")
+    english_translation: str = Field(
+        ..., description="Direct English translation of the spoken input (e.g., 'Bought shampoo for 10,000 Riel')"
+    )
+    item_detail: str = Field(
+        ..., description="Specific item or service context (e.g., 'Toiletries / Shampoo')"
+    )
+
+
+class InvalidTransactionResponse(BaseModel):
+    valid: Literal[False] = Field(..., description="Must be false for invalid input")
+    reason_code: Literal[
+        "no_amount", "not_financial", "vague_intent", "unclear_speech", "unsupported_action"
+    ] = Field(..., description="Reason why input cannot be parsed")
+
+
+class TransactionResultSchema(BaseModel):
+    data: Union[ValidTransactionResponse, InvalidTransactionResponse] = Field(
+        ..., discriminator="valid"
+    )
+
+
+# --- 2. EXCEPTIONS & CONSTANTS ---
+
+class NotATransactionError(Exception):
+    """Raised when the input is a well-formed model response indicating the
+    transcript does NOT represent a valid transaction (e.g. no amount, unclear
+    speech, not financial in nature). This is an expected, handled outcome —
+    NOT a server/model failure — and should propagate to the router untouched
+    so it can be returned as a normal 200 'out_of_scope' response.
+    """
     REASON_MESSAGES = {
         "no_amount": "I didn't catch an amount. Please say how much you spent or received.",
         "not_financial": "This app only handles expense and income — that didn't sound like a transaction.",
-        "vague_intent": "I couldn't tell if that was a purchase or income. Try saying it more directly, like 'I spent 5 dollars on coffee'.",
+        "vague_intent": "I couldn't tell if that was a purchase or income. Try saying it more directly.",
         "unclear_speech": "I couldn't clearly understand that. Could you repeat the amount and what it was for?",
-        "unsupported_action": "This app only records expenses and income — it can't do transfers, balance checks, or other actions yet.",
+        "unsupported_action": "This app only records expenses and income — it can't do transfers or balance checks.",
     }
-    DEFAULT_MESSAGE = "We only handle expense and income actions. Please try again with an amount and what it was for."
+    DEFAULT_MESSAGE = "We only handle expense and income actions. Please try again with an amount."
 
     def __init__(self, reason_code: str, raw_text: str):
         self.reason_code = reason_code
@@ -25,51 +64,44 @@ class NotATransactionError(Exception):
 
 
 class TransactionValidationError(Exception):
-    """Raised when the model returned JSON but it fails schema/business validation."""
+    """Raised only for genuine model/schema failures — malformed JSON, output
+    that doesn't conform to TransactionResultSchema, etc. This is an actual
+    upstream/model error and should surface to the router as a 502.
+    """
     pass
 
 
-VALID_TYPES = {"expense", "income"}
-VALID_CATEGORIES = {
-    "Food", "Transport", "Shopping", "Salary", "Bills",
-    "Entertainment", "Health", "Education", "Investment", "Gift", "Other",
-}
-VALID_CURRENCIES = {"USD", "KHR"}
-VALID_REASON_CODES = {
-    "no_amount", "not_financial", "vague_intent", "unclear_speech", "unsupported_action"
-}
+MIN_PLAUSIBLE_KHR = 100
 
-# Known STT corruption patterns for Khmer number/currency words.
-# These match by SHAPE (number-word + unit-word), not by hardcoded literal numbers,
-# so they generalize across ពីរ/បួន/ប្រាំ/etc. rather than only fixing one number.
-# Add new patterns here as you discover more failure modes in production logs.
+# Expanded STT repairs for garbled audio & dialect variations
 KHMER_NUMBER_UNIT_REPAIRS = [
-    # Number words losing their trailing consonant/sound before a unit word
-    # (លាន=million, ពាន់=thousand, ម៉ឺន=10k, សែន=100k)
-    (r"ពី(លាន|ពាន់|ម៉ឺន|សែន)", r"ពីរ\1"),      # ពី + unit -> ពីរ (2) + unit
-    (r"បួ(លាន|ពាន់|ម៉ឺន|សែន)", r"បួន\1"),      # បួ + unit -> បួន (4) + unit
-    (r"ប្រា(លាន|ពាន់|ម៉ឺន|សែន)", r"ប្រាំ\1"),  # ប្រា + unit -> ប្រាំ (5) + unit
-    # Currency word garbling
-    (r"បុលា|ដុលា|ដុល្លា(?!រ)", "ដុល្លារ"),      # -> ដុល្លារ (dollar)
-    (r"រាល្ត្រ|រៀន(?=\s|$)", "រៀល"),            # -> រៀល (riel)
-    # Common verb garbling
-    (r"ចាច់", "ចាយ"),                            # -> ចាយ (spent)
+    # --- 1. GARBLED WORDS (Fixing your exact transcript error) ---
+    (r"ស័ពូ\s*កក្សក្យ|សាប៊ូ\s*កក្សក្យ|ស័ពូ\s*កក់សក់", "សាប៊ូកក់សក់"), # Fixes "shampoo" garbling
+    (r"ជាមួយ\s*មក|ជាមួយ\s*ម៉ឺន|មួយ\s*មក", "មួយម៉ឺន"),               # Fixes "10,000" garbling
+
+    # --- 2. NUMBER REPAIRS ---
+    (r"ពី(លាន|ពាន់|ម៉ឺន|សែន)", r"ពីរ\1"),
+    (r"បួ(លាន|ពាន់|ម៉ឺន|សែន)", r"បួន\1"),
+    (r"ប្រា(លាន|ពាន់|ម៉ឺន|សែន)", r"ប្រាំ\1"),
+    (r"ពីរំព័ន្ធ", "ពីរពាន់"),
+
+    # --- 3. CURRENCY REPAIRS ---
+    (r"បុលា|ដុលា|ដុល្លា(?!រ)", "ដុល្លារ"),
+    (r"រាល្ត្រ|រៀន(?=\s|$)|មក\s*រៀល", "រៀល"),
+
+    # --- 4. VERB REPAIRS ---
+    (r"ចាច់", "ចាយ"),
 ]
 
 
 def normalize_khmer_stt(text: str) -> str:
-    """
-    Apply lightweight regex-based repairs for known STT corruption patterns
-    in Khmer voice transcripts, before sending to the extraction LLM.
-    This is a patch layer, not a full STT fix — it only repairs known,
-    observed failure modes. Log NotATransactionError cases and grow this
-    list from real data over time.
-    """
     normalized = text
     for pattern, replacement in KHMER_NUMBER_UNIT_REPAIRS:
         normalized = re.sub(pattern, replacement, normalized)
     return normalized
 
+
+# --- 3. VOICE SERVICE ---
 
 class VoiceService:
 
@@ -79,156 +111,131 @@ class VoiceService:
     async def extract_transaction(self, text: str) -> dict:
         normalized_text = normalize_khmer_stt(text)
 
-        prompt = f"""
-You are a financial transaction extraction AI built for a Cambodian personal finance app.
+        system_prompt = """
+You are a highly precise financial extraction assistant built for a Cambodian personal finance app.
+Extract transaction metadata, translate the input to clear English, and detail the specific item.
 
-The input text comes from VOICE (speech-to-text), so expect it to be informal,
-unpunctuated, or slightly mistranscribed. It may be:
-- Khmer
-- English
-- Mixed Khmer and English (very common in real usage, e.g. "coffee ម្សិលមិញ ២ដុល្លារ")
+=== CAMBODIAN CURRENCY CONTEXT ===
+1. Explicit currency spoken ("ដុល្លារ", "dollar", "$") -> USD.
+2. Explicit currency spoken ("រៀល", "riel", "៛") -> KHR.
+3. Spoken Khmer Numbers:
+   - មួយ=1, ពីរ=2, បី=3, បួន=4, ប្រាំ=5, ដប់=10, ម្ភៃ=20, មួយរយ=100, ពាន់=1000, ម៉ឺន=10000, សែន=100000, លាន=1000000.
+4. Implicit Currency Rules:
+   - Unspecified numbers >= 1,000 -> KHR (e.g., "passapp 5000" -> 5000 KHR).
+   - Unspecified numbers < 100 -> USD (e.g., "coffee 2.5" -> 2.5 USD).
 
-=== VOICE-SPECIFIC QUIRKS ===
-- Numbers may be spoken as words ("twenty five dollars", "ប្រាំ ដុល្លារ") — convert to digits.
-- Filler words, false starts, or repeated words may appear ("uh", "like", "I mean",
-  "គឺ", "អឺ", "ចឹង") — ignore them.
-- No punctuation — infer meaning from context and word order.
-- Minor speech-to-text errors (dropped words, homophones, garbled currency words) may
-  occur — infer the most likely intended meaning rather than failing outright.
+=== COMMON SERVICES/ITEMS VOCABULARY (do not treat these as garbled) ===
+These are common, valid Khmer words for everyday transactions — recognize them
+confidently rather than flagging them as unclear:
+   - កាត់សក់ = haircut (Health/Shopping/Other depending on context; treat as a service expense)
+   - សាប៊ូកក់សក់ = shampoo
+   - ប្រេងឥន្ធនៈ / សាំង = fuel/gas
+   - កាហ្វេ = coffee
+   - អាហារ = food/meal
 
-=== KHMER NUMBER WORDS (spoken) — map exactly, never guess ===
-  មួយ=1, ពីរ=2, បី=3, បួន=4, ប្រាំ=5, ប្រាំមួយ=6, ប្រាំពីរ=7, ប្រាំបី=8, ប្រាំបួន=9, ដប់=10,
-  ដប់មួយ=11, ម្ភៃ=20, សាមសិប=30, សែសិប=40, ហាសិប=50, ហុកសិប=60, ចិតសិប=70, ប៉ែតសិប=80, កៅសិប=90,
-  មួយរយ=100, ពាន់=1000, ម៉ឺន=10000, សែន=100000
-  Combine naturally: ដប់ប្រាំ=15, ម្ភៃប្រាំ=25, ពីររយ=200, ពីរម៉ឺន=20000.
-  Never substitute a different number than what was actually spoken.
+=== WORKED EXAMPLES ===
+Example 1 (valid):
+Input: "កាត់សក់អស់មួយម៉ឺនរៀល"
+Meaning: "Haircut cost ten thousand riel" — a clear, well-formed transaction.
+Output: {"valid": true, "type": "expense", "category": "Health", "amount": 10000, "currency": "KHR", "english_translation": "Haircut cost 10,000 riel", "item_detail": "Haircut"}
 
-=== CURRENCY (critical — Cambodia uses both USD and Riel interchangeably) ===
-  - USD signals: "ដុល្លារ", "dollar(s)", "$", "buck(s)"
-  - Riel signals: "រៀល", "៛", or a bare large round number with no unit in a market/food/
-    transport context (e.g. "ម្ភៃពាន់" alone in a food context usually means 20,000 riel,
-    NOT 20,000 dollars — riel amounts are almost always in the thousands+ while dollar
-    amounts for daily spending are almost always small, under ~100).
-  - If currency is genuinely ambiguous but an amount is clearly stated, default to "USD"
-    only if the number is small (<100) and no riel cue exists; otherwise default to "KHR".
-  - Never invent an amount if no number was actually spoken.
+Example 2 (invalid - no amount):
+Input: "ខ្ញុំទិញកាហ្វេ"
+Meaning: "I bought coffee" — no amount spoken.
+Output: {"valid": false, "reason_code": "no_amount"}
 
-=== CATEGORY GUIDANCE — infer from the item/activity, not just the verb ===
-  Food:          ម្ហូប, បាយ, ផ្សារ (market/groceries), កាហ្វេ, ភេសជ្ជៈ, ភោជនីយដ្ឋាន, snack, coffee,
-                 restaurant, street food, ដុត/អាំង (grill), noodles, drinks
-  Transport:     ម៉ូតូឌុប (moto-taxi), តុកតុក/tuk-tuk, ឡានក្រុង (bus), ប្រេង/សាំង (fuel/gas),
-                 ចតឡាន (parking), Grab, PassApp, taxi
-  Shopping:      ទិញសម្លៀកបំពាក់ (clothes), ទំនិញអេឡិចត្រូនិច, ផ្សារទំនើប (supermarket non-food goods),
-                 general purchases not tied to another category
-  Bills:         ថ្លៃឈ្នួលផ្ទះ/ជួលផ្ទះ (rent), ថ្លៃភ្លើង (electricity), ថ្លៃទឹក (water),
-                 ថ្លៃណិត/wifi (internet), ជាវទឹកលេខ/top-up ទូរស័ព្ទ (phone credit), phone bill
-  Health:        គ្រូពេទ្យ (doctor), ថ្នាំ (medicine), មន្ទីរពេទ្យ (hospital), ឱសថស្ថាន (pharmacy),
-                 checkup, vaccine
-  Education:     ថ្លៃសាលា/សាលារៀន (school fees), សៀវភៅ (books), ថ្នាក់រៀន/tuition, course fee
-  Entertainment: ភាពយន្ត (movies), game, streaming (Netflix), ខារ៉ាអូខេ, party
-  Salary:        ប្រាក់ខែ, ប្រាក់បៀវត្សរ៍, salary, paycheck — only for INCOME
-  Investment:    ភាគហ៊ុន (stocks), គ្រីបតូ (crypto), ការវិនិយោគ, savings deposit intended as investment
-  Gift:          អំណោយ, ថវិកាជំនួយ, pocket money given or received as a gift
-  If genuinely unclear, use "Other" rather than defaulting to "Shopping".
+Example 3 (invalid - truly unclear):
+Input: "asdkj qwoiej xoxo"
+Meaning: Not real words in any language.
+Output: {"valid": false, "reason_code": "unclear_speech"}
 
-=== INCOME vs EXPENSE — determine from meaning, not keywords alone ===
-  - Expense signals: ចំណាយ, ទិញ (bought), បង់ (paid for something), ចាយ, spent, cost me, gave, lost
-  - Income signals: ទទួល (received), ចំណូល, ត្រូវបានផ្តល់ (was given), ប្រាក់ខែចូល (salary came in),
-    earned, sold, got paid, deposited
-  - Do NOT default to "expense" when unsure — weigh both possibilities from context.
-  - Example: "boss paid me 200 dollars" -> income (money received), even though "paid" appears.
+=== CRITICAL: DO NOT GUESS OR INVENT DATA (read this carefully) ===
+The input text comes from imperfect speech-to-text and MAY contain words that are
+not real Khmer/English words, or garbled fragments where the speech-to-text engine
+failed. You must NEVER paper over this by inventing a plausible-sounding answer.
+However, do NOT mark ordinary, recognizable Khmer words as "unclear" just because
+they are informal or colloquial — only use "unclear_speech" when the text truly
+cannot be understood (nonsense syllables, fragments with no plausible meaning).
 
-=== OUT-OF-SCOPE / NON-TRANSACTION VALIDATION (important) ===
-This app ONLY handles two kinds of actions: recording an EXPENSE or recording an INCOME.
-Anything else spoken by the user — questions, greetings, commands, unrelated topics,
-vague statements with no amount — is OUT OF SCOPE and must be marked invalid.
+Specifically:
+- NEVER invent an amount that is not clearly, unambiguously present as a spoken
+  number in the text. Do NOT estimate a "typical" price for an item (e.g. do not
+  guess "$2.50" for tea just because that sounds like a normal price) — if no
+  number is clearly spoken, this is invalid with reason_code "no_amount".
+- NEVER invent item_detail or english_translation details that are not directly
+  supported by words actually present in the text (e.g. do not invent a quantity
+  like "2 boxes" unless a quantity was actually spoken alongside a real item and
+  a real unit).
+- If the text contains words that are not real, recognizable Khmer or English
+  words (garbled STT fragments, nonsense syllables), and you cannot confidently
+  reconstruct what was meant, mark the input invalid with reason_code
+  "unclear_speech" — do NOT guess your way to a clean-looking JSON output.
+- A transaction should only be marked valid if a real item/action AND a real,
+  clearly stated amount are both present. When in doubt between a recognizable
+  common word (see vocabulary list above) and "unclear", prefer recognizing it.
+  When in doubt between inventing an amount and marking "no_amount", prefer
+  "no_amount". A wrong invented answer is worse than asking the user to repeat
+  themselves — but so is rejecting a clear, valid transaction.
 
-Mark the input INVALID when any of these apply, and choose the matching reason_code:
-
-  "no_amount"          -> No number/amount is mentioned or inferable at all.
-  "not_financial"      -> The text is unrelated to money entirely (greeting, question,
-                           weather, command, small talk, random noise/gibberish).
-  "vague_intent"        -> Money is mentioned but with no clear amount or direction
-                           (e.g. "I might buy something later", "how much is it").
-  "unclear_speech"      -> The speech is too garbled/incomplete to determine a transaction,
-                           even though it might have been financial in nature.
-  "unsupported_action"  -> The text describes a financial concept this app does not track
-                           (e.g. "transfer money to my friend", "check my balance",
-                           "delete my last transaction", "set a budget") — expense/income
-                           ONLY, not transfers, balance checks, or budget management.
-
-When invalid, return ONLY:
-{{
-    "valid": false,
-    "reason_code": "no_amount" | "not_financial" | "vague_intent" | "unclear_speech" | "unsupported_action"
-}}
-
-When valid, return ONLY:
-{{
-    "valid": true,
-    "type": "expense" | "income",
-    "category": "Food | Transport | Shopping | Salary | Bills | Entertainment | Health | Education | Investment | Gift | Other",
-    "amount": 0,
-    "currency": "USD" | "KHR"
-}}
-
-=== RULES ===
-- Return ONLY valid JSON, nothing else — no explanation, no markdown fences.
-- Amount must be a plain number (convert spoken numbers to digits exactly as spoken).
-- Never guess an amount that wasn't spoken; if none was spoken, the input is invalid.
-
-Text:
-{normalized_text}
+=== OUTPUT REQUIREMENTS (only when valid) ===
+- english_translation: Accurate English translation of the spoken input. Do not
+  add details (quantities, items, amounts) beyond what was actually said.
+- item_detail: Precise details on what was bought/received, using only what was
+  actually spoken (e.g. 'Toiletries / Shampoo', 'Motorcycle Fuel', 'Coffee / Beverage').
 """
 
-        raw_response = await self.client.generate(prompt, model=self.client.text_model)
-        cleaned = self.client.clean_json(raw_response)
+        user_prompt = f"Transcript to process: {normalized_text}"
+
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "transaction_extraction",
+                "strict": True,
+                "schema": TransactionResultSchema.model_json_schema(),
+            },
+        }
+
+        raw_response = await self.client.generate(
+            prompt=user_prompt,
+            system=system_prompt,
+            model=self.client.text_model,
+            response_format=response_format,
+        )
 
         try:
-            data = json.loads(cleaned)
-        except json.JSONDecodeError as e:
-            raise ValueError(
-                f"Model did not return valid JSON.\nError: {e}\nRaw output:\n{raw_response}"
-            )
+            cleaned = self.client.clean_json(raw_response)
+            result = TransactionResultSchema.model_validate_json(cleaned)
+        except Exception as e:
+            # Only genuine schema/parsing failures land here (malformed JSON,
+            # response that doesn't conform to TransactionResultSchema, etc).
+            print(f"[voice_service] Extraction failed: {e}\nRaw output: {raw_response}")
+            raise TransactionValidationError(f"Model output violates JSON schema: {e}")
 
-        return self._validate(data, original_text=text)
+        # IMPORTANT: _validate is called OUTSIDE the try/except above.
+        # It can legitimately raise NotATransactionError (e.g. reason_code
+        # "unclear_speech", "no_amount") when the model correctly determines
+        # the input isn't a valid transaction. That is an expected, handled
+        # result — not a schema/model error — so it must propagate untouched
+        # to the router's `except NotATransactionError` handler, which returns
+        # a normal 200 "out_of_scope" response instead of a 502.
+        return self._validate(result.data, original_text=text)
 
-    def _validate(self, data: dict, original_text: str) -> dict:
-        if not isinstance(data, dict):
-            raise TransactionValidationError(f"Expected a JSON object, got: {type(data)}")
+    def _validate(
+        self,
+        data: Union[ValidTransactionResponse, InvalidTransactionResponse],
+        original_text: str
+    ) -> dict:
+        if isinstance(data, InvalidTransactionResponse) or data.valid is False:
+            raise NotATransactionError(data.reason_code, original_text)
 
-        # Out-of-scope voice input
-        if data.get("valid") is False:
-            reason_code = data.get("reason_code")
-            if reason_code not in VALID_REASON_CODES:
-                reason_code = "not_financial"  # safe fallback if model returns junk
-            raise NotATransactionError(reason_code, original_text)
-
-        if data.get("valid") is not True:
-            raise TransactionValidationError(
-                f"Missing or invalid 'valid' field in model output: {data}"
-            )
-
-        tx_type = data.get("type")
-        category = data.get("category")
-        amount = data.get("amount")
-        currency = data.get("currency")
-
-        if tx_type not in VALID_TYPES:
-            raise TransactionValidationError(f"Invalid type: {tx_type!r}")
-
-        if category not in VALID_CATEGORIES:
-            raise TransactionValidationError(f"Invalid category: {category!r}")
-
-        if not isinstance(amount, (int, float)) or amount <= 0:
-            raise TransactionValidationError(f"Invalid amount: {amount!r}")
-
-        if currency not in VALID_CURRENCIES:
-            raise TransactionValidationError(f"Invalid currency: {currency!r}")
+        if data.currency == "KHR" and data.amount < MIN_PLAUSIBLE_KHR:
+            raise NotATransactionError("unclear_speech", original_text)
 
         return {
-            "type": tx_type,
-            "category": category,
-            "amount": amount,
-            "currency": currency,
+            "original_text": original_text,
+            "english_translation": data.english_translation,
+            "type": data.type.capitalize(),
+            "category": f"{data.category} ({data.item_detail})",
+            "amount": data.amount,
+            "currency": data.currency,
         }

@@ -1,6 +1,7 @@
 import os
 import re
 import time
+from typing import Optional, Union
 
 import httpx
 
@@ -13,8 +14,6 @@ class OllamaClient:
         self.text_model = "qwen/qwen-2.5-7b-instruct"
 
         if not self.api_key:
-            # Fail loudly at startup instead of silently sending "Bearer None"
-            # and getting a confusing 401 deep inside a request later.
             raise RuntimeError(
                 "OPENROUTER_API_KEY environment variable is not set."
             )
@@ -22,12 +21,22 @@ class OllamaClient:
     async def generate(
         self,
         prompt: str,
-        images: list[str] | None = None,
-        model: str | None = None,
+        system: Optional[str] = None,
+        images: Optional[list[str]] = None,
+        model: Optional[str] = None,
         temperature: float = 0,
         max_tokens: int = 700,
-        provider_sort: str = "throughput",  # "throughput" | "latency" | "price" | None
+        response_format: Optional[dict] = None,  # Support OpenRouter JSON Schema
+        provider_sort: Optional[str] = "throughput",
+        **kwargs,  # Gracefully swallow unused kwargs
     ) -> str:
+        messages = []
+
+        # 1. Add system prompt if provided
+        if system:
+            messages.append({"role": "system", "content": system})
+
+        # 2. Add user prompt with/without images
         if images:
             content = [{"type": "text", "text": prompt}]
             for img_b64 in images:
@@ -35,9 +44,9 @@ class OllamaClient:
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}
                 })
-            messages = [{"role": "user", "content": content}]
+            messages.append({"role": "user", "content": content})
         else:
-            messages = [{"role": "user", "content": prompt}]
+            messages.append({"role": "user", "content": prompt})
 
         payload = {
             "model": model or self.text_model,
@@ -45,6 +54,10 @@ class OllamaClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+
+        # Handle Structured Outputs for OpenRouter
+        if response_format:
+            payload["response_format"] = response_format
 
         if provider_sort:
             payload["provider"] = {"sort": provider_sort}
@@ -70,12 +83,9 @@ class OllamaClient:
             provider_used = data.get("provider", "unknown")
             print(
                 f"[OpenRouter] model={payload['model']} provider={provider_used} "
-                f"elapsed={elapsed:.2f}s tokens_out={choice.get('index', '?')}"
+                f"elapsed={elapsed:.2f}s"
             )
 
-            # Warn (don't silently truncate) if the model hit the token limit —
-            # this is exactly the failure mode that produces unparseable JSON
-            # on long receipts with many line items.
             if choice.get("finish_reason") == "length":
                 print(
                     f"WARNING: OpenRouter response was truncated (finish_reason=length). "

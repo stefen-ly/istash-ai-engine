@@ -10,7 +10,7 @@ The extracted data can also be analyzed to predict the most appropriate expense 
 
 - 📷 AI-powered receipt understanding
 - 🤖 Qwen3-VL-32B vision-language model
-- 🤖 qwen/qwen-2.5-7b-instruct for 
+- 🤖 qwen/qwen-2.5-7b-instruct for category prediction
 - 🌐 OpenRouter API integration
 - 🌏 Khmer and English receipt support
 - 📄 Structured JSON extraction
@@ -76,10 +76,14 @@ The extracted data can also be analyzed to predict the most appropriate expense 
 app/
 ├── api/
 │   ├── receipt.py
-│   └── category.py
+│   ├── category.py
+│   ├── voice_to_text.py
+│   ├── assistant_router.py
+│   └── recommendation_router.py
 │
 ├── core/
-│   └── config.py
+│   ├── config.py
+│   └── security.py
 │
 ├── schemas/
 │   ├── receipt.py
@@ -88,6 +92,7 @@ app/
 ├── services/
 │   ├── receipt_service.py
 │   ├── category_service.py
+│   ├── voice_service.py
 │   └── openrouter_client.py
 │
 ├── utils/
@@ -147,8 +152,18 @@ pip install -r requirements.txt
 Create a `.env` file.
 
 ```env
+DATABASE_URL=postgresql+asyncpg://user:password@localhost:5435/dbname
 OPENROUTER_API_KEY=your_api_key
 VISION_MODEL=qwen/qwen3-vl-32b-instruct
+INTERNAL_API_KEY=your_generated_secret
+CORS_ORIGINS=["*"]
+ENV=development
+```
+
+Generate a secure `INTERNAL_API_KEY`:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 ---
@@ -156,19 +171,25 @@ VISION_MODEL=qwen/qwen3-vl-32b-instruct
 ## Running the Project
 
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --port 8081
 ```
 
 Server:
 
 ```
-http://localhost:8000
+http://localhost:8081
 ```
 
 Swagger:
 
 ```
-http://localhost:8000/docs
+http://localhost:8081/docs
+```
+
+Health check:
+
+```
+http://localhost:8081/health
 ```
 
 ---
@@ -178,7 +199,7 @@ http://localhost:8000/docs
 ### Scan Receipt
 
 ```
-POST /receipt/scan
+POST /api/v1/receipt/scan
 ```
 
 Uploads a receipt image and returns structured receipt information.
@@ -195,7 +216,7 @@ Supported formats:
 ### Predict Category
 
 ```
-POST /category/predict
+POST /api/v1/category/predict
 ```
 
 Predicts the most appropriate category using transaction information and a list of allowed categories.
@@ -242,6 +263,153 @@ Average response time:
 **≈2–4 seconds**
 
 (depending on image quality and OpenRouter latency)
+
+---
+
+## Integration Guide for Spring Boot (Backend-to-Backend)
+
+This service is called by Spring Boot as an internal service — not directly by browsers. All requests must be authenticated with a shared API key.
+
+### 1. Connection Details
+
+| Item | Value |
+|------|-------|
+| Base URL (local) | `http://localhost:8081` |
+| Base URL (prod) | *(internal service URL — provided separately)* |
+| Auth method | API Key via header |
+| Header name | `X-API-Key` |
+
+> The API key value is shared securely (not committed to any repo or chat) — request it from the backend owner.
+
+### 2. Authentication
+
+Every request under `/api/v1/**` requires the header:
+
+```
+X-API-Key: <shared-secret>
+```
+
+Requests missing or with an invalid key receive:
+
+```json
+// 401 Unauthorized
+{
+  "detail": "Invalid API key"
+}
+```
+
+The `/health` endpoint is the only exception — no auth required, safe for load balancer / readiness probes.
+
+### 3. Available Endpoints
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/health` | Liveness check (no auth) |
+| POST | `/api/v1/receipt/scan` | Upload receipt image, get structured JSON |
+| POST | `/api/v1/category/predict` | Predict expense category |
+| POST | `/api/v1/voice/*` | Voice-to-transaction extraction |
+| GET/POST | `/api/v1/assistant/*` | Assistant endpoints |
+| GET/POST | `/api/v1/recommendation/*` | Recommendation endpoints |
+
+Full schema and live testing: **`http://localhost:8081/docs`** (Swagger UI)
+Machine-readable spec for code/DTO generation: **`http://localhost:8081/openapi.json`**
+
+### 4. Example Request (curl)
+
+```bash
+curl -X POST http://localhost:8081/api/v1/receipt/scan \
+  -H "X-API-Key: your-secret-here" \
+  -F "file=@receipt.jpg"
+```
+
+### 5. Example Spring Boot Client (WebClient)
+
+```java
+@Configuration
+public class FastApiClientConfig {
+
+    @Value("${fastapi.base-url}")
+    private String baseUrl;
+
+    @Value("${fastapi.api-key}")
+    private String apiKey;
+
+    @Bean
+    public WebClient fastApiWebClient() {
+        return WebClient.builder()
+            .baseUrl(baseUrl)
+            .defaultHeader("X-API-Key", apiKey)
+            .build();
+    }
+}
+```
+
+```yaml
+# application.yml
+fastapi:
+  base-url: http://localhost:8081
+  api-key: ${FASTAPI_INTERNAL_API_KEY}
+```
+
+```java
+@Service
+public class ReceiptClient {
+
+    private final WebClient webClient;
+
+    public ReceiptClient(WebClient fastApiWebClient) {
+        this.webClient = fastApiWebClient;
+    }
+
+    public ReceiptDto scanReceipt(MultipartFile file) {
+        MultipartBodyBuilder builder = new MultipartBodyBuilder();
+        builder.part("file", file.getResource());
+
+        return webClient.post()
+            .uri("/api/v1/receipt/scan")
+            .contentType(MediaType.MULTIPART_FORM_DATA)
+            .body(BodyInserters.fromMultipartData(builder.build()))
+            .retrieve()
+            .bodyToMono(ReceiptDto.class)
+            .block();
+    }
+}
+```
+
+### 6. Error Response Format
+
+All errors follow a consistent shape:
+
+```json
+{
+  "detail": "message describing the error"
+}
+```
+
+| Status | Meaning |
+|--------|---------|
+| 401 | Missing/invalid `X-API-Key` |
+| 422 | Validation error (bad request body/params) |
+| 500 | Unhandled server error (logged server-side) |
+
+### 7. Timeouts (recommended on Spring's side)
+
+AI inference (`/receipt/scan`) typically takes **2–4 seconds**. Configure client timeouts accordingly:
+
+```java
+HttpClient httpClient = HttpClient.create()
+    .responseTimeout(Duration.ofSeconds(10)); // buffer above the ~2-4s typical latency
+
+WebClient.builder()
+    .clientConnector(new ReactorClientHttpConnector(httpClient))
+    ...
+```
+
+### 8. Notes
+
+- This service does not manage authentication/authorization for end users — that responsibility stays with Spring Boot. The API key only verifies the request originates from a trusted service.
+- Response fields are defined by each endpoint's Pydantic schema — check `/openapi.json` for the exact current shape before writing DTOs, since fields may evolve.
+- Networking: for production, prefer an internal service URL (VPC/cluster-internal DNS) over exposing this service on the public internet.
 
 ---
 

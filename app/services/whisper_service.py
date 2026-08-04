@@ -5,9 +5,9 @@ class WhisperService:
 
     def __init__(
         self,
-        model_size: str = "whisper-small-khmer-v2-ct2",
+        model_size: str = "PhanithLIM/whisper-small-khmer-ct2",
         device: str = "cpu",
-        compute_type: str = "int8"
+        compute_type: str = "int8_float32"
     ):
         """
         model_size: path to a local CTranslate2-converted model, OR a stock
@@ -18,10 +18,23 @@ class WhisperService:
         on Khmer audio. Pass a stock size string instead if you want to compare
         against generic Whisper, e.g. WhisperService(model_size="medium").
 
-        compute_type options on CPU:
-            "int8"         -> fastest, least accurate
-            "int8_float16" -> middle ground
-            "float32"      -> slowest, most accurate
+        No medium/large Khmer-finetuned checkpoint is publicly available as of
+        writing — only small/tiny finetunes exist (seanghay, PhanithLIM). So
+        "upgrading" here means better inference config, not a bigger model.
+        Worth A/B testing against "PhanithLIM/whisper-small-khmer-ct2" too —
+        it's a separate training run and may do better/worse on your users'
+        actual accents/audio conditions.
+
+        compute_type options on CPU (device="cpu"):
+            "int8"          -> fastest, least accurate
+            "int8_float32"  -> middle ground (default — better accuracy than
+                                int8 at a modest speed cost)
+            "float32"       -> slowest, most accurate
+
+        Note: "int8_float16" and plain "float16" require GPU support and will
+        raise ValueError on CPU ("target device or backend do not support
+        efficient int8_float16 computation") — that's why int8_float32 is
+        used here instead as the CPU-safe middle ground.
 
         Note: faster_whisper only accelerates on CUDA GPUs. On Apple
         Silicon there is no Metal backend, so device="cpu" is correct
@@ -48,7 +61,24 @@ class WhisperService:
             vad_filter=True,
             vad_parameters={
                 "min_silence_duration_ms": 500  # avoid cutting words on brief pauses
-            }
+            },
+            # Biases decoding toward this app's domain vocabulary (money,
+            # food, transport, common purchase words) — helps disambiguate
+            # short/garbled clips toward plausible finance-related output
+            # instead of unrelated homophones. Extend this list from real
+            # production transcripts over time.
+            initial_prompt=(
+                "ចំណាយ ចំណូល ដុល្លារ រៀល បាយ កាហ្វេ ម៉ូតូឌុប សាប៊ូ "
+                "ថ្លៃ ទិញ លុយ ពាន់ ម៉ឺន សែន"
+            ),
+            # Default is True in faster-whisper, which conditions each
+            # segment's decoding on the previous segment's text. That's
+            # meant for long-running audio (lectures, meetings) where
+            # context carries across segments. Voice memos here are short,
+            # single-sentence clips — conditioning on prior text mostly
+            # adds risk of repetition/hallucination loops with no real
+            # benefit, so it's disabled.
+            condition_on_previous_text=False,
         )
 
         # segment.text already carries its own leading space from Whisper,
