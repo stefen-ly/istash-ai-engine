@@ -1,6 +1,8 @@
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 
+from app.schemas.common import Language
+
 from .financial import FinancialSummary
 
 
@@ -9,6 +11,7 @@ class AssistantQueryRequest(BaseModel):
     walletId: str
     dateFrom: datetime
     dateTo: datetime
+    lang: Language = "en"
     financialSummary: FinancialSummary
 
     model_config = ConfigDict(
@@ -45,11 +48,11 @@ class AssistantQueryResponse(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "answer": "You spent $300 on food this month, which is your highest spending category. Your total expense is $850.50 and your remaining balance is $649.50.",
+                "answer": "You spent $300 on Food this month, which is your largest category and about 35% of your total $850.50 in expenses. That's up $70.50 compared to last month's $780.",
                 "suggestedActions": [
-                    "Set a monthly food budget",
-                    "Review your restaurant expenses",
-                    "Track daily spending"
+                    "Review your Food spending since it's your top category",
+                    "Set a monthly budget for Food",
+                    "Compare Food spending again next month to see if the trend continues"
                 ]
             }
         }

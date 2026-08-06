@@ -17,6 +17,7 @@ async def query_assistant(payload: AssistantQueryRequest):
         result = await assistant_service.explain_finances(
             question=payload.question,
             summary=payload.financialSummary,
+            lang=payload.lang,
         )
 
         return AssistantQueryResponse(**result)

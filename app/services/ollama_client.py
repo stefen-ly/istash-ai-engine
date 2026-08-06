@@ -25,6 +25,7 @@ class OllamaClient:
         images: Optional[list[str]] = None,
         model: Optional[str] = None,
         temperature: float = 0,
+        top_p: float = 0.1,
         max_tokens: int = 700,
         response_format: Optional[dict] = None,  # Support OpenRouter JSON Schema
         provider_sort: Optional[str] = "throughput",
@@ -52,6 +53,7 @@ class OllamaClient:
             "model": model or self.text_model,
             "messages": messages,
             "temperature": temperature,
+            "top_p": top_p,
             "max_tokens": max_tokens,
         }
 

@@ -1,7 +1,7 @@
 # app/main.py
 import logging
 from contextlib import asynccontextmanager
-
+from app.api.pdf import router as pdf_router
 from dotenv import load_dotenv
 load_dotenv(override=True)  # must run before any app/service imports that read env vars
 
@@ -71,6 +71,8 @@ def create_app() -> FastAPI:
     app.include_router(category_router, prefix=api_prefix)
     app.include_router(assistant_router, prefix=api_prefix)
     app.include_router(recommendation_router.router, prefix=api_prefix)
+    app.include_router(pdf_router, prefix=api_prefix)
+    
     return app
 
 

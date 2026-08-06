@@ -1,4 +1,5 @@
 from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio
 
 
 class WhisperService:
@@ -7,53 +8,61 @@ class WhisperService:
         self,
         khmer_model_size: str = "PhanithLIM/whisper-small-khmer-ct2",
         english_model_size: str = "Systran/faster-whisper-small.en",
+        lid_model_size: str = "medium",
         device: str = "cpu",
         compute_type: str = "int8_float32",
     ):
         """
-        Loads TWO Whisper models, each used ONLY for its own language:
+        Loads THREE Whisper models with distinct jobs:
 
-        - khmer_model_size: Khmer-finetuned checkpoint.
-        - english_model_size: English-only checkpoint. English-only models
-          beat multilingual models of the same size specifically on English
-          audio.
+        - khmer_model_size: Khmer-finetuned checkpoint, used for the actual
+          transcription when the caller selects Khmer.
+        - english_model_size: English-only checkpoint, used for the actual
+          transcription when the caller selects English.
+        - lid_model_size: a stock MULTILINGUAL checkpoint, used ONLY as an
+          independent cross-check to validate that the selected language
+          actually matches the audio. Never used for the final transcription
+          text itself.
 
-        WHY THERE'S NO AUTOMATIC LANGUAGE DETECTION HERE (read this if
-        you're wondering why the caller has to specify the language):
+        WHY THE CALLER SPECIFIES THE LANGUAGE (no auto-routing):
 
-        Three different automatic-detection approaches were tried and all
-        failed in practice, for concrete, measurable reasons:
+        Three different automatic-detection approaches were tried as the
+        PRIMARY routing mechanism and all failed in practice: a general
+        top-1 language guess misdetected Khmer as unrelated languages;
+        racing both specialized models' decode confidence failed because
+        the Khmer-finetuned model is systematically overconfident even on
+        audio it can't understand; and a dedicated LID pass alone still gave
+        low-confidence, ambiguous guesses on real short/accented clips.
+        Rather than keep chasing full auto-detection, the caller specifies
+        the language directly (e.g. from a UI toggle the user picks before
+        recording), and only ONE specialized model runs per request —
+        faster and more accurate than guessing.
 
-        1. Top-1 language guess from a general multilingual model — Khmer,
-           a low-resource language, kept getting misdetected as an unrelated
-           language entirely.
+        WHY THE LID MODEL IS STILL HERE, THEN (read this if you're
+        debugging a "selected Khmer but spoke English" bug):
 
-        2. Racing both specialized models and keeping whichever produced the
-           more confident transcription — failed because the Khmer-finetuned
-           model is systematically OVERCONFIDENT. Narrow finetuning collapses
-           its output distribution toward "always sounds like fluent Khmer,"
-           so even on English audio it can't understand, it hallucinates
-           Khmer text with HIGHER confidence than the English model gets on a
-           CORRECT transcription of the same clip. No fixed calibration
-           margin worked reliably in both directions — the gap size varied
-           clip to clip.
+        Even though the caller states the language, we can't just trust it
+        blindly — if the user selects the wrong option (or the UI defaults
+        wrong), the Khmer-finetuned model will happily hallucinate fluent,
+        HIGH-CONFIDENCE Khmer text from English audio it doesn't actually
+        understand (see LOW_CONFIDENCE_THRESHOLD's docstring for the
+        measured evidence — this isn't theoretical, it was observed
+        repeatedly). Because that model's own confidence score can't be
+        trusted to catch its own mistake, we ask a SEPARATE, independent
+        model — one with no stake in "defending" either language — for a
+        second opinion: P(km) vs P(en) from detect_language()'s calibrated
+        probability distribution. If the independent check disagrees with
+        what the caller selected, we flag it as a likely mismatch,
+        REGARDLESS of how confident the selected-language model claimed to
+        be. See transcribe() for exactly how the two signals are combined.
 
-        3. A dedicated language-ID pass using detect_language() on a
-           separate multilingual model — more principled (compares a single
-           calibrated probability distribution instead of two differently-
-           trained models), but still produced low-confidence, unreliable
-           guesses on real short/accented voice-memo audio (e.g. 31% top
-           guess, genuinely ambiguous).
-
-        Conclusion: automatic language detection on short, accented,
-        real-world voice clips is inherently unreliable, even with the
-        "correct" tool. Rather than keep chasing detection accuracy, the
-        caller (e.g. the API endpoint, driven by which button/toggle the
-        user picked before recording) specifies the language directly. This
-        trades a small UX requirement (user indicates language up front) for
-        full transcription accuracy and zero ambiguity — and it's also
-        cheaper, since only one model runs per request instead of two or
-        three.
+        HONEST LIMITATION: this is a heuristic safety net, not a guarantee.
+        On short, noisy, or heavily accented clips, even the independent LID
+        model can be genuinely unsure (real observed example: top guess only
+        31% confidence, on an ambiguous clip). No combination of checks can
+        perfectly resolve audio that's inherently ambiguous — the more
+        reliable fix for hard clips is asking the user to re-record more
+        clearly, not further heuristics.
 
         compute_type options on CPU (device="cpu"):
             "int8"          -> fastest, least accurate
@@ -74,7 +83,32 @@ class WhisperService:
         self.english_model = WhisperModel(
             english_model_size, device=device, compute_type=compute_type
         )
-        print("[whisper_service] English model loaded. Both models ready.")
+        print("[whisper_service] English model loaded.")
+
+        print(f"[whisper_service] Loading language-ID model: {lid_model_size} ...")
+        self.lid_model = WhisperModel(
+            lid_model_size, device=device, compute_type=compute_type
+        )
+        print("[whisper_service] Language-ID model loaded. All models ready.")
+
+    def _detect_km_vs_en(self, audio_path: str) -> dict:
+        """
+        Independent second opinion: returns P(km) and P(en) specifically
+        (ignoring all other languages) from the dedicated LID model's
+        calibrated probability distribution. This model has no finetuning
+        bias toward either language, so it doesn't share the Khmer model's
+        overconfidence problem.
+        """
+        language, language_probability, all_language_probs = (
+            self.lid_model.detect_language(decode_audio(audio_path))
+        )
+        probs_by_lang = dict(all_language_probs) if all_language_probs else {}
+        return {
+            "top1_language": language,
+            "top1_probability": language_probability,
+            "p_km": probs_by_lang.get("km", 0.0),
+            "p_en": probs_by_lang.get("en", 0.0),
+        }
 
     def _transcribe_with(
         self, model: WhisperModel, audio_path: str, language: str
@@ -111,11 +145,16 @@ class WhisperService:
         segments = list(segments)  # materialize so we can use it twice
 
         if not segments:
+            # VAD filtered out everything — genuine silence/no speech, not a
+            # language mismatch. Keep this distinct so the caller can give
+            # an accurate message ("didn't hear anything" vs "wrong
+            # language"), instead of a misleading mismatch message.
             return {
                 "text": "",
                 "language": info.language,
                 "language_probability": info.language_probability,
-                "confidence": float("-inf"),
+                "confidence": None,
+                "no_speech_detected": True,
             }
 
         text = " ".join(segment.text.strip() for segment in segments).strip()
@@ -131,34 +170,37 @@ class WhisperService:
             "language": info.language,
             "language_probability": info.language_probability,
             "confidence": confidence,
+            "no_speech_detected": False,
         }
 
-    # CONFIDENCE THRESHOLD FOR LANGUAGE-MISMATCH DETECTION — read this
-    # before tuning.
+    # CONFIDENCE THRESHOLD (own-model signal) — read this before tuning.
     #
     # If a user selects e.g. "English" but actually speaks Khmer, forcing
     # the English model to decode it produces low-confidence, often
     # incoherent English-sounding output. We flag results below this
-    # threshold as a likely mismatch rather than silently returning
-    # nonsense to the LLM extraction step.
+    # threshold as a likely mismatch.
     #
-    # IMPORTANT ASYMMETRY — this check is much more reliable for the
-    # English endpoint than the Khmer endpoint. From real testing, correct
-    # English transcriptions have scored confidence as low as -0.77 (on
-    # genuinely correct but accented/imperfect speech), so this threshold
-    # has to stay conservative enough not to reject legitimate English.
-    # Meanwhile the Khmer-finetuned model is empirically OVERCONFIDENT —
-    # even when fed English audio it can't understand, it can score above
-    # -0.25 while hallucinating fluent-looking Khmer garbage. That means
-    # this same check is LESS able to catch "user selected Khmer but
-    # actually spoke English" — the Khmer model may stay confident anyway.
-    # Treat mismatch detection on the Khmer endpoint as a weaker signal
-    # than on the English endpoint until tuned against real test data.
-    #
-    # TUNING: test with real mismatched audio (e.g. speak Khmer, select
-    # English) and real correct audio in both languages, check the
-    # confidence numbers via the debug field, and adjust from there.
+    # ASYMMETRY: this signal alone is much more reliable for the English
+    # endpoint than the Khmer endpoint. Correct English transcriptions have
+    # scored confidence as low as -0.77 (genuinely correct but accented
+    # speech), so this threshold has to stay lenient enough not to reject
+    # legitimate English. Meanwhile the Khmer-finetuned model is empirically
+    # OVERCONFIDENT — it can score above -0.25 while hallucinating fluent-
+    # looking Khmer garbage from English audio. This is exactly why
+    # _detect_km_vs_en() exists as a SECOND, independent signal below — see
+    # transcribe() for how the two combine to catch what this one alone
+    # would miss on the Khmer side.
     LOW_CONFIDENCE_THRESHOLD = -1.0
+
+    # LID CROSS-CHECK MARGIN — how much the independent model must prefer
+    # the OTHER language before we override the caller's language selection
+    # as a likely mismatch. Kept as a margin rather than a bare comparison
+    # because LID probabilities on short/ambiguous clips can be noisy in
+    # absolute terms; requiring a clear preference reduces false positives
+    # on genuinely correct but acoustically tricky audio. Tune from real
+    # test data — lower it if real mismatches are slipping through, raise
+    # it if legitimate audio is getting wrongly flagged.
+    LID_MISMATCH_MARGIN = 0.20
 
     def transcribe_khmer(self, audio_path: str) -> dict:
         """Transcribe audio known to be Khmer, using the Khmer-finetuned model."""
@@ -170,17 +212,24 @@ class WhisperService:
 
     def transcribe(self, audio_path: str, language: str) -> dict:
         """
-        Explicit dispatcher. `language` is REQUIRED (no default / no
-        auto-detect) — must be "km" or "en". Callers should know the
-        language up front (e.g. from a UI toggle/button the user selected
-        before recording) and call transcribe_khmer()/transcribe_english()
-        directly, or use this if routing by a variable is more convenient.
+        Explicit dispatcher. `language` is REQUIRED — must be "km" or "en".
 
-        Adds a "likely_mismatch" flag: True if confidence fell below
-        LOW_CONFIDENCE_THRESHOLD, suggesting the audio may not actually be
-        in the selected language (or was simply unclear). See the
-        threshold's docstring above for tuning notes and the known
-        asymmetry between the two languages.
+        Mismatch detection combines TWO independent signals (either one
+        triggering is enough to flag "likely_mismatch"):
+
+          1. The selected-language model's OWN decode confidence
+             (LOW_CONFIDENCE_THRESHOLD) — catches cases where the forced
+             transcription itself looks incoherent/low-confidence. Reliable
+             mainly on the English side (see asymmetry note above).
+
+          2. An INDEPENDENT LID model's P(km) vs P(en) cross-check
+             (LID_MISMATCH_MARGIN) — catches cases where the selected-
+             language model stayed confidently wrong (the Khmer
+             overconfidence problem), because this second model has no
+             finetuning bias defending either language.
+
+        Only computed when speech was actually detected — see
+        "no_speech_detected" for the separate silence case.
         """
         if language == "km":
             result = self.transcribe_khmer(audio_path)
@@ -191,7 +240,38 @@ class WhisperService:
                 f"Unsupported language {language!r}. Must be 'km' or 'en'."
             )
 
-        result["likely_mismatch"] = result["confidence"] < self.LOW_CONFIDENCE_THRESHOLD
+        if result["no_speech_detected"]:
+            result["likely_mismatch"] = False
+            result["mismatch_reason"] = None
+            return result
+
+        own_confidence_low = result["confidence"] < self.LOW_CONFIDENCE_THRESHOLD
+
+        lid_result = self._detect_km_vs_en(audio_path)
+        result["_debug_lid"] = lid_result
+
+        selected_p = lid_result["p_km"] if language == "km" else lid_result["p_en"]
+        other_p = lid_result["p_en"] if language == "km" else lid_result["p_km"]
+        lid_disagrees = other_p > selected_p + self.LID_MISMATCH_MARGIN
+
+        print(
+            "[whisper_service] MISMATCH CHECK\n"
+            f"  language={language}  own_confidence={result['confidence']:.4f} "
+            f"(low={own_confidence_low})\n"
+            f"  LID: P(km)={lid_result['p_km']:.4f}  P(en)={lid_result['p_en']:.4f}  "
+            f"(disagrees={lid_disagrees})"
+        )
+
+        result["likely_mismatch"] = own_confidence_low or lid_disagrees
+        if own_confidence_low and lid_disagrees:
+            result["mismatch_reason"] = "both"
+        elif own_confidence_low:
+            result["mismatch_reason"] = "low_confidence"
+        elif lid_disagrees:
+            result["mismatch_reason"] = "lid_disagrees"
+        else:
+            result["mismatch_reason"] = None
+
         return result
 
 
