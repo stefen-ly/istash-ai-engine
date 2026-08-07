@@ -10,7 +10,7 @@ class TransactionItem(BaseModel):
     currency: str
 
 
-class PdfReportRequest(BaseModel):
+class ReportRequest(BaseModel):
 
     user_name: str
 

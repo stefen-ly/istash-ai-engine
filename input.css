@@ -1,0 +1,5 @@
+@import "tailwindcss";
+ 
+/* Scan the Jinja2 templates for Tailwind classes actually used in the PDF */
+@source "../app/templates";
+ 

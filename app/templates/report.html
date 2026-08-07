@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>{{ report_title }}</title>
+<link rel="stylesheet" href="static/css/output.css">
+<style>
+  @font-face {
+    font-family: "Noto Sans Khmer";
+    src: url("static/fonts/NotoSansKhmer-Regular.ttf") format("truetype");
+    font-weight: 100 900;
+    font-display: swap;
+  }
+  * {
+    font-family: "Inter", "Noto Sans Khmer", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  @page { size: A4; margin: 0; }
+  body { background: #DEE0E3; }
+  .avoid-break { break-inside: avoid; page-break-inside: avoid; }
+  table { border-collapse: collapse; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+</style>
+</head>
+<body class="p-6">
+
+  <!-- ============ OUTER REPORT CARD ============ -->
+  <div class="max-w-3xl mx-auto bg-white rounded-3xl shadow-sm px-9 py-8">
+
+    <!-- ============ HEADER ============ -->
+    <header class="avoid-break flex items-start justify-between pb-4 border-b border-gray-100">
+      <div class="flex items-center gap-3">
+        {% if has_logo %}
+          <img src="static/images/istash-logo.png" alt="iStash" class="h-11 w-11" />
+        {% else %}
+          <svg width="44" height="44" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect width="44" height="44" rx="12" fill="#123273"/>
+            <path d="M13 30c0-2.8 2.6-4.6 6.3-5.9 3.7-1.3 6.3-2.7 6.3-5.3 0-2.4-2.4-4-5.6-4-3 0-5.2 1.4-5.9 3.8" stroke="#F3BA42" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+            <circle cx="14.5" cy="30" r="2.3" fill="#F3BA42"/>
+            <circle cx="29" cy="15.5" r="2.3" fill="#F3BA42"/>
+          </svg>
+        {% endif %}
+        <span class="text-2xl font-extrabold" style="color:#123273;">iStash</span>
+      </div>
+      <div class="text-right">
+        <p class="text-xs font-medium text-gray-400">AI-Powered Finance</p>
+        <p class="text-lg font-bold" style="color:#123273;">{{ khmer_report_title }}</p>
+      </div>
+    </header>
+
+    <!-- ============ REPORT INFO ============ -->
+    <section class="avoid-break flex items-center justify-between py-4 text-sm">
+      <p class="text-gray-500">
+        <span class="text-gray-400">{{ labels.prepared_by }}:</span>
+        <span class="font-semibold text-gray-800">{{ user_name }}</span>
+      </p>
+      <p class="text-gray-500">
+        <span class="text-gray-400">{{ labels.date }}:</span>
+        <span class="font-semibold text-gray-800">{{ generated_date_khmer }}</span>
+      </p>
+    </section>
+
+    <!-- ============ SUMMARY CARDS ============ -->
+    <section class="avoid-break grid grid-cols-4 gap-3 mb-6">
+      <div class="rounded-2xl border border-gray-100 px-4 py-3" style="background:#F2FDF5;">
+        <p class="text-xs font-medium" style="color:#5EC269;">{{ labels.total_income }}</p>
+        <p class="mt-1 text-xl font-extrabold" style="color:#5EC269;">{{ total_income_display }}</p>
+      </div>
+      <div class="rounded-2xl border border-gray-100 px-4 py-3" style="background:#FCF2F2;">
+        <p class="text-xs font-medium" style="color:#DD524C;">{{ labels.total_expense }}</p>
+        <p class="mt-1 text-xl font-extrabold" style="color:#DD524C;">{{ total_expense_display }}</p>
+      </div>
+      <div class="rounded-2xl border border-gray-100 px-4 py-3" style="background:#F0F6FE;">
+        <p class="text-xs font-medium" style="color:#123273;">{{ labels.balance }}</p>
+        <p class="mt-1 text-xl font-extrabold" style="color:#123273;">{{ balance_display }}</p>
+      </div>
+      <div class="rounded-2xl border border-gray-100 px-4 py-3" style="background:#FEFBED;">
+        <p class="text-xs font-medium" style="color:#E9A23B;">{{ labels.savings_rate }}</p>
+        <p class="mt-1 text-xl font-extrabold" style="color:#E9A23B;">{{ savings_rate_display }}</p>
+      </div>
+    </section>
+
+    {% if has_transactions %}
+    {% for section in currency_sections %}
+    <!-- ============ CHART ROW ({{ section.currency }}) ============ -->
+    <section class="avoid-break grid grid-cols-2 gap-4 mb-6">
+      <div class="rounded-2xl border border-gray-100 p-4">
+        <div class="flex items-center justify-between mb-1">
+          <h3 class="text-sm font-semibold text-gray-700">{{ labels.income_vs_expense }}</h3>
+          {% if currency_sections|length > 1 %}
+          <span class="rounded-full bg-gray-900 text-white text-[10px] font-semibold px-2 py-0.5">{{ section.currency }}</span>
+          {% endif %}
+        </div>
+        {% if section.bar_chart_data_uri %}
+          <img src="{{ section.bar_chart_data_uri }}" class="w-full h-auto" alt="Income vs expense" />
+        {% else %}
+          <p class="text-xs text-gray-400 py-10 text-center">No data</p>
+        {% endif %}
+      </div>
+      <div class="rounded-2xl border border-gray-100 p-4">
+        <h3 class="text-sm font-semibold text-gray-700 mb-1">{{ labels.expense_distribution }}</h3>
+        <div class="flex items-center gap-3">
+          {% if section.donut_chart_data_uri %}
+            <img src="{{ section.donut_chart_data_uri }}" class="w-28 h-28 shrink-0" alt="Expense distribution" />
+            <ul class="text-xs space-y-1.5">
+              {% for cat in section.categories %}
+              <li class="flex items-center gap-1.5 text-gray-600">
+                <span class="h-2 w-2 rounded-full shrink-0" style="background-color: {{ cat.color }};"></span>
+                {{ cat.category }}
+              </li>
+              {% endfor %}
+            </ul>
+          {% else %}
+            <p class="text-xs text-gray-400 py-10 text-center w-full">No data</p>
+          {% endif %}
+        </div>
+      </div>
+    </section>
+    {% endfor %}
+    {% endif %}
+
+    <!-- ============ TRANSACTION TABLE ============ -->
+    <section>
+      <h3 class="text-base font-bold mb-3" style="color:#123273;">{{ labels.transactions }}</h3>
+      {% if has_transactions %}
+      <div class="rounded-2xl border border-gray-100 overflow-hidden">
+        <table class="w-full text-xs">
+          <thead>
+            <tr class="text-left text-gray-400 border-b border-gray-100">
+              <th class="py-2.5 px-4 font-medium">{{ labels.col_title }}</th>
+              <th class="py-2.5 px-4 font-medium">{{ labels.col_category }}</th>
+              <th class="py-2.5 px-4 font-medium text-right">{{ labels.col_amount }}</th>
+              <th class="py-2.5 px-4 font-medium text-right">{{ labels.col_date }}</th>
+              <th class="py-2.5 px-4 font-medium text-right">{{ labels.col_currency }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for tx in transactions %}
+            <tr class="border-b border-gray-50">
+              <td class="py-2.5 px-4">
+                <div class="flex items-center gap-2">
+                  <span class="h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0"
+                        style="background-color:{{ tx.icon_bg }}; color:{{ tx.icon_color }};">
+                    {{ tx.initials }}
+                  </span>
+                  <span class="font-medium text-gray-800">{{ tx.title }}</span>
+                </div>
+              </td>
+              <td class="py-2.5 px-4">
+                <span class="rounded-full px-2.5 py-1 text-[10px] font-medium"
+                      style="background-color:{{ tx.category_bg }}; color:{{ tx.category_color }};">
+                  {{ tx.category }}
+                </span>
+              </td>
+              <td class="py-2.5 px-4 text-right font-semibold" style="color:#DD524C;">{{ tx.amount_display }}</td>
+              <td class="py-2.5 px-4 text-right text-gray-400 whitespace-nowrap">{{ tx.date }}</td>
+              <td class="py-2.5 px-4 text-right text-gray-400 whitespace-nowrap">{{ tx.currency }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="rounded-2xl bg-gray-50 border border-gray-100 p-8 text-center">
+        <p class="text-xs text-gray-400">{{ labels.no_transactions }}</p>
+      </div>
+      {% endif %}
+    </section>
+
+    <!-- ============ FOOTER ============ -->
+    <footer class="avoid-break flex items-center justify-between pt-5 mt-5 border-t border-gray-100 text-xs text-gray-400">
+      <p>{{ labels.footer_generated_by }} <span class="font-bold" style="color:#123273;">iStash</span></p>
+      <p>{{ generated_date_khmer }}</p>
+    </footer>
+
+  </div>
+
+</body>
+</html>
