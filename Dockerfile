@@ -4,9 +4,14 @@
 # wheels, so this needs to line up with what was actually tested locally.
 FROM python:3.14-slim
 
-# System dependency needed by faster-whisper/av for reliable audio decoding
+# ffmpeg: needed by faster-whisper/av for reliable audio decoding
+# tesseract-ocr + khm/eng data: local ground-truth text extraction for
+# receipt OCR (Khmer + English) ahead of the cloud vision model
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    tesseract-ocr \
+    tesseract-ocr-khm \
+    tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 # Set the working directory in the container
@@ -15,6 +20,10 @@ WORKDIR /app
 # Copy the requirements file and install dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+# The playwright pip package only installs the Python driver -- the actual
+# Chromium binary pdf_service.py launches has to be fetched separately.
+RUN playwright install --with-deps chromium
 
 # Copy the FastAPI app files (excludes anything in .dockerignore, e.g. .env, .venv, uploads)
 COPY . .

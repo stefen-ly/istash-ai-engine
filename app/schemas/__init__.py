@@ -8,7 +8,15 @@ from .transaction import (
     CategoryPredictionResponse,
 )
 from .financial import CategoryBreakdown, FinancialSummary
-from .assistant import AssistantQueryRequest, AssistantQueryResponse
+from .assistant import (
+    AiGenerationRequest,
+    AiGenerationResponse,
+    AiResponsePayload,
+    AiResult,
+    AssistantQueryRequest,
+    AssistantQueryResponse,
+    OllamaGenerationResult,
+)
 from .recommendation import (
     TransactionIn,
     PeriodIn,
@@ -24,6 +32,8 @@ __all__ = [
     "TransactionType", "TransactionSchema", "AllowedCategory",
     "CategoryPredictionRequest", "CategoryPredictionResponse",
     "CategoryBreakdown", "FinancialSummary",
+    "AiGenerationRequest", "AiGenerationResponse", "AiResponsePayload", "AiResult",
+    "OllamaGenerationResult",
     "AssistantQueryRequest", "AssistantQueryResponse",
     "TransactionIn", "PeriodIn", "RecommendationRequest",
     "RecommendationSummary", "RecommendationResponse",

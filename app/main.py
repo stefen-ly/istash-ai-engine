@@ -74,10 +74,12 @@ def create_app() -> FastAPI:
     # CORS
     # --------------------------------------------------------
 
+    # Browsers reject a wildcard origin combined with credentialed requests,
+    # so only allow credentials when CORS_ORIGINS names specific origins.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
-        allow_credentials=True,
+        allow_credentials=settings.CORS_ORIGINS != ["*"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -132,7 +134,6 @@ def create_app() -> FastAPI:
 
     app.include_router(
         assistant_router,
-        prefix=api_prefix,
     )
 
     app.include_router(

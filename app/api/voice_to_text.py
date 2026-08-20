@@ -66,7 +66,7 @@ async def voice_to_json(
             audio_path = temp.name
 
         try:
-            transcript = whisper_service.transcribe(audio_path, language=language)
+            transcript = await whisper_service.transcribe(audio_path, language=language)
         except HTTPException:
             raise
         except Exception as e:

@@ -2,7 +2,7 @@ import os
 import uuid
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from app.schemas import ReceiptResponse
-from app.services.ocr_service import OcrService   # <-- changed
+from app.services.ocr_service import NotAReceiptError, OcrService   # <-- changed
 
 router = APIRouter(
     prefix="/receipt",
@@ -34,6 +34,13 @@ async def scan_receipt(file: UploadFile = File(...)):
         data = await ocr_service.extract_receipt(file_path)   # <-- changed
 
         return ReceiptResponse(success=True, data=data)
+
+    except NotAReceiptError as e:
+        # Expected outcome for a bad/unclear photo, not a server failure --
+        # a distinct status lets callers tell "retake the photo" apart from
+        # "the server broke" instead of getting a 500 either way.
+        print("RECEIPT EXTRACTION REJECTED:", e)
+        raise HTTPException(status_code=422, detail=str(e))
 
     except Exception as e:
         print("RECEIPT EXTRACTION ERROR:", e)

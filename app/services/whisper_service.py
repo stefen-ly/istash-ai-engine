@@ -1,3 +1,5 @@
+import asyncio
+
 from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 
@@ -91,16 +93,20 @@ class WhisperService:
         )
         print("[whisper_service] Language-ID model loaded. All models ready.")
 
-    def _detect_km_vs_en(self, audio_path: str) -> dict:
+    def _detect_km_vs_en(self, audio) -> dict:
         """
         Independent second opinion: returns P(km) and P(en) specifically
         (ignoring all other languages) from the dedicated LID model's
         calibrated probability distribution. This model has no finetuning
         bias toward either language, so it doesn't share the Khmer model's
         overconfidence problem.
+
+        `audio` is the already-decoded waveform (see transcribe()) rather
+        than a file path, so this doesn't re-decode the same audio file a
+        second time.
         """
         language, language_probability, all_language_probs = (
-            self.lid_model.detect_language(decode_audio(audio_path))
+            self.lid_model.detect_language(audio)
         )
         probs_by_lang = dict(all_language_probs) if all_language_probs else {}
         return {
@@ -110,11 +116,9 @@ class WhisperService:
             "p_en": probs_by_lang.get("en", 0.0),
         }
 
-    def _transcribe_with(
-        self, model: WhisperModel, audio_path: str, language: str
-    ) -> dict:
+    def _transcribe_with(self, model: WhisperModel, audio, language: str) -> dict:
         segments, info = model.transcribe(
-            audio_path,
+            audio,
             language=language,
             beam_size=5,
             vad_filter=True,
@@ -202,15 +206,15 @@ class WhisperService:
     # it if legitimate audio is getting wrongly flagged.
     LID_MISMATCH_MARGIN = 0.20
 
-    def transcribe_khmer(self, audio_path: str) -> dict:
+    def transcribe_khmer(self, audio) -> dict:
         """Transcribe audio known to be Khmer, using the Khmer-finetuned model."""
-        return self._transcribe_with(self.khmer_model, audio_path, "km")
+        return self._transcribe_with(self.khmer_model, audio, "km")
 
-    def transcribe_english(self, audio_path: str) -> dict:
+    def transcribe_english(self, audio) -> dict:
         """Transcribe audio known to be English, using the English-only model."""
-        return self._transcribe_with(self.english_model, audio_path, "en")
+        return self._transcribe_with(self.english_model, audio, "en")
 
-    def transcribe(self, audio_path: str, language: str) -> dict:
+    async def transcribe(self, audio_path: str, language: str) -> dict:
         """
         Explicit dispatcher. `language` is REQUIRED — must be "km" or "en".
 
@@ -228,17 +232,32 @@ class WhisperService:
              overconfidence problem), because this second model has no
              finetuning bias defending either language.
 
-        Only computed when speech was actually detected — see
-        "no_speech_detected" for the separate silence case.
+        PERFORMANCE: both the selected-language transcription and the LID
+        cross-check are synchronous, CPU-bound faster-whisper calls. They're
+        offloaded to worker threads (asyncio.to_thread) so a single request
+        doesn't block the event loop and stall every other request being
+        served by this process, and they run concurrently via asyncio.gather
+        since the LID check doesn't depend on the transcription's output —
+        only on the same decoded audio. The audio itself is decoded once
+        up front and shared by both, instead of each model decoding the
+        file separately. On a genuinely silent clip this means the LID
+        model's result is computed and then discarded (see
+        "no_speech_detected" below) -- a small wasted computation traded
+        for roughly halving wall-clock latency on the common case where
+        speech IS present.
         """
-        if language == "km":
-            result = self.transcribe_khmer(audio_path)
-        elif language == "en":
-            result = self.transcribe_english(audio_path)
-        else:
+        if language not in ("km", "en"):
             raise ValueError(
                 f"Unsupported language {language!r}. Must be 'km' or 'en'."
             )
+
+        audio = await asyncio.to_thread(decode_audio, audio_path)
+        model = self.khmer_model if language == "km" else self.english_model
+
+        result, lid_result = await asyncio.gather(
+            asyncio.to_thread(self._transcribe_with, model, audio, language),
+            asyncio.to_thread(self._detect_km_vs_en, audio),
+        )
 
         if result["no_speech_detected"]:
             result["likely_mismatch"] = False
@@ -247,7 +266,6 @@ class WhisperService:
 
         own_confidence_low = result["confidence"] < self.LOW_CONFIDENCE_THRESHOLD
 
-        lid_result = self._detect_km_vs_en(audio_path)
         result["_debug_lid"] = lid_result
 
         selected_p = lid_result["p_km"] if language == "km" else lid_result["p_en"]

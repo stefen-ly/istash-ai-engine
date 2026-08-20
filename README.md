@@ -156,15 +156,28 @@ DATABASE_URL=postgresql+asyncpg://user:password@localhost:5435/dbname
 OPENROUTER_API_KEY=your_api_key
 VISION_MODEL=qwen/qwen3-vl-32b-instruct
 INTERNAL_API_KEY=your_generated_secret
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=qwen2.5:7b
+INTERNAL_AI_API_KEY=your_separate_internal_ai_secret
+AI_REQUEST_TIMEOUT_SECONDS=60
 CORS_ORIGINS=["*"]
 ENV=development
 ```
+
+`CORS_ORIGINS=["*"]` is fine for local dev. In production, set it to the
+actual calling origin(s), e.g. `CORS_ORIGINS=["https://your-spring-service.example.com"]`
+-- with the wildcard, the app now disables `allow_credentials` automatically
+(browsers reject that combination anyway), so anything relying on
+credentialed cross-origin requests needs a real origin list here.
 
 Generate a secure `INTERNAL_API_KEY`:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
+
+Use a separately generated value for `INTERNAL_AI_API_KEY`. Never commit either
+secret.
 
 ---
 
@@ -195,6 +208,63 @@ http://localhost:8081/health
 ---
 
 ## API Endpoints
+
+### AI Internal Generation API
+
+`POST /internal/v1/ai/generate` is the internal Spring Boot → FastAPI structured
+AI generation endpoint. It requires:
+
+```text
+X-Internal-Api-Key: <INTERNAL_AI_API_KEY>
+```
+
+Spring sends rendered `systemPrompt` and `userPrompt` values and optional safe
+generation settings. The legacy `outputSchema` request field remains accepted for
+compatibility, but this endpoint no longer delegates its transport contract to the
+model. FastAPI asks Ollama for generated content, preserves non-empty plain text,
+and serializes JSON objects or arrays without enforcing Spring's business schema.
+The complete generated content is always returned as a string at
+`content.response.result` with model metadata.
+FastAPI does not authenticate frontend users or query, calculate, or modify user
+finance data; Spring remains the source of truth and performs authoritative output
+schema validation.
+
+```bash
+curl -X POST http://localhost:8081/internal/v1/ai/generate \
+  -H "Content-Type: application/json" \
+  -H "X-Internal-Api-Key: YOUR_LOCAL_INTERNAL_KEY" \
+  -d '{
+    "systemPrompt": "You are a helpful personal finance assistant.",
+    "userPrompt": "Explain what a budget is.",
+    "modelName": null,
+    "generationConfig": {
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "max_tokens": 500
+    }
+  }'
+```
+
+Successful responses use one language-independent structure:
+
+```json
+{
+  "content": {
+    "response": {
+      "code": 200,
+      "result": "A generated answer"
+    }
+  },
+  "model": "qwen2.5:7b",
+  "finishReason": "stop"
+}
+```
+
+Khmer requests are inferred from Khmer text (or an explicit Khmer instruction),
+receive Cambodian Khmer style guidance, and use conservative generation defaults.
+Obvious greeting-only requests are answered briefly. If a generated Khmer answer
+is empty, mostly English, corrupted, repetitive, or a provider failure message,
+FastAPI makes at most one stricter retry before returning a controlled error.
 
 ### Scan Receipt
 

@@ -94,8 +94,45 @@ KHMER_NUMBER_UNIT_REPAIRS = [
 ]
 
 
+# Digit (Khmer or Arabic numeral) immediately followed by a Khmer magnitude
+# word, e.g. "១ម៉ឺន" (digit "1" + "ten-thousand") = 10000, and chained runs of
+# these like "១ម៉ឺន ២ពាន់ ៣រយ" (10000 + 2000 + 300 = 12300). Spelled-out
+# compounds like "ពីរម៉ឺនប្រាំពាន់" are handled by the LLM via the prompt's
+# number rules, but digit+unit arithmetic (including summing a chained run)
+# is what the model was getting wrong -- so we resolve it deterministically
+# before the text ever reaches the model.
+_KHMER_DIGITS = "០១២៣៤៥៦៧៨៩"
+_KHMER_DIGITS_TO_ARABIC = str.maketrans(_KHMER_DIGITS, "0123456789")
+
+_UNIT_MULTIPLIERS = {
+    "រយ": 100,
+    "ពាន់": 1_000,
+    "ម៉ឺន": 10_000,
+    "សែន": 100_000,
+    "លាន": 1_000_000,
+}
+
+_DIGIT_UNIT_TERM = r"[០-៩0-9]+(?:[.,][០-៩0-9]+)?\s*(?:" + "|".join(_UNIT_MULTIPLIERS) + r")"
+_DIGIT_UNIT_TERM_PATTERN = re.compile(
+    r"([០-៩0-9]+(?:[.,][០-៩0-9]+)?)\s*(" + "|".join(_UNIT_MULTIPLIERS) + r")"
+)
+# A run of one or more consecutive terms (e.g. "១ម៉ឺន ២ពាន់ ៣រយ"), separated
+# only by whitespace or a zero-width space (​ shows up in some STT output).
+_DIGIT_UNIT_RUN_PATTERN = re.compile(
+    r"(?:" + _DIGIT_UNIT_TERM + r"[\s​]*)+"
+)
+
+
+def _sum_digit_unit_run(match: "re.Match[str]") -> str:
+    total = 0.0
+    for term in _DIGIT_UNIT_TERM_PATTERN.finditer(match.group(0)):
+        number_str = term.group(1).translate(_KHMER_DIGITS_TO_ARABIC).replace(",", "")
+        total += float(number_str) * _UNIT_MULTIPLIERS[term.group(2)]
+    return str(int(total)) if total == int(total) else str(total)
+
+
 def normalize_khmer_stt(text: str) -> str:
-    normalized = text
+    normalized = _DIGIT_UNIT_RUN_PATTERN.sub(_sum_digit_unit_run, text)
     for pattern, replacement in KHMER_NUMBER_UNIT_REPAIRS:
         normalized = re.sub(pattern, replacement, normalized)
     return normalized

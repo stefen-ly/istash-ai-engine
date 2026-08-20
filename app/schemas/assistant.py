@@ -1,9 +1,91 @@
+import json
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+MAX_PROMPT_LENGTH = 50_000
+MAX_CONFIG_ENTRIES = 20
+MAX_SCHEMA_ENTRIES = 100
+
+
+class AiGenerationRequest(BaseModel):
+    systemPrompt: str = Field(min_length=1, max_length=MAX_PROMPT_LENGTH)
+    userPrompt: str = Field(min_length=1, max_length=MAX_PROMPT_LENGTH)
+    modelName: str | None = Field(default=None, max_length=200)
+    generationConfig: dict[str, Any] | None = None
+    outputSchema: dict[str, Any] | None = None
+
+    @field_validator("systemPrompt", "userPrompt")
+    @classmethod
+    def prompt_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("prompt must not be blank")
+        return value
+
+    @field_validator("generationConfig")
+    @classmethod
+    def generation_config_must_be_small(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is not None and len(value) > MAX_CONFIG_ENTRIES:
+            raise ValueError("generationConfig has too many entries")
+        return value
+
+    @field_validator("outputSchema")
+    @classmethod
+    def output_schema_must_be_sane(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return value
+        if len(value) > MAX_SCHEMA_ENTRIES:
+            raise ValueError("outputSchema has too many root entries")
+        if len(json.dumps(value, separators=(",", ":"))) > 100_000:
+            raise ValueError("outputSchema is too large")
+        if value.get("type") not in (None, "object"):
+            raise ValueError("outputSchema root type must be object")
+        properties = value.get("properties")
+        if properties is not None and not isinstance(properties, dict):
+            raise ValueError("outputSchema properties must be an object")
+        return value
+
+
+class AiResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: Literal[200] = 200
+    result: str = Field(min_length=1)
+
+
+class AiResponsePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    response: AiResult
+
+
+class AiGenerationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: AiResponsePayload
+    model: str = Field(min_length=1)
+    finishReason: str = Field(min_length=1)
+
+
+class OllamaGenerationResult(BaseModel):
+    content: Any
+    model: str | None = None
+    finishReason: str | None = None
+
 
 from app.schemas.common import Language
 
 from .financial import FinancialSummary
+
+
+# Legacy schemas retained for import compatibility. The old route is no longer
+# registered because Spring now renders and supplies trusted prompts.
 
 
 class AssistantQueryRequest(BaseModel):
